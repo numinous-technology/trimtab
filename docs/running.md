@@ -48,10 +48,11 @@ find $(python3 -c "import sglang,os;print(os.path.dirname(sglang.__file__))") \
 
 ## vLLM
 
-Two launch requirements, both the same gates vLLM puts on its own dev routes.
-`VLLM_SERVER_DEV_MODE=1` enables the `/trimtab/*` routes. `--enable-sleep-mode`
-lets warm reinit free the KV pool. Without sleep mode, hot knobs still work and
-warm reinit refuses cleanly.
+Two launch requirements. `VLLM_SERVER_DEV_MODE=1` enables the `/trimtab/*`
+routes, the same gate vLLM puts on its own dev routes. `--enable-sleep-mode`
+is what `POST /trimtab/reinit` checks for, because the KV cache it tears down
+lives in the CuMemAllocator pool that sleep mode sets up. Without sleep mode,
+hot knobs still work and warm reinit refuses cleanly.
 
 ```
 pip install -e /path/to/trimtab
@@ -68,6 +69,11 @@ python3 -m trimtab.cli get --engine vllm --url http://localhost:8000
 ```
 
 Revert the same way, against the vllm package directory.
+
+Under `trimtab.cli supervise --engine vllm` the supervisor adds
+`--enable-sleep-mode` to the launch command itself. It starts the engine with
+its own environment and does not set `VLLM_SERVER_DEV_MODE`, so export that
+variable before you start the supervisor.
 
 ## Hardware notes
 
@@ -88,13 +94,25 @@ issue as `--max-mamba-cache-size`.
 
 ## Verifying the warm path
 
-Warm reinit is measured by `bench/warm_reinit_bench.py`, which resizes the KV
-pool three times on a live server and serves a generation after each.
+Warm reinit is measured by `bench/warm_reinit_bench.py`, which rebuilds the KV
+pool three times on a live server and serves a generation after each. Run it
+on an idle server, since both engines refuse a reinit while requests are in
+flight. It exits non-zero unless all three reinits and all three generations
+succeed.
 
 ```
 python3 bench/warm_reinit_bench.py --engine sglang --base http://localhost:30000
 python3 bench/warm_reinit_bench.py --engine vllm   --base http://localhost:8000
 ```
+
+On SGLang it changes `mem_fraction_static`, then sets an explicit
+`max_total_tokens` with a lower `max_running_requests`, then sets
+`mem_fraction_static` back. On vLLM it changes `gpu_memory_utilization` three
+times and moves `max_num_seqs` with it on the second and third. Each row of
+the output has the engine's own free and rebuild timers and the pool size read
+back afterwards. The last reinit also stays readable on the server, under
+`last_reinit` in `GET /trimtab/knobs` on vLLM and in the `trimtab` block of
+`GET /get_server_info` on SGLang.
 
 ## Without a GPU
 

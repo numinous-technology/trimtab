@@ -5,12 +5,12 @@
         The KV cache is allocated inside CuMemAllocator.use_memory_pool(
         tag="kv_cache"). Dropping the tensor references marks the blocks free,
         but torch.cuda.empty_cache() errors on a pluggable allocator
-        (pytorch/pytorch#145168), so the pages are not returned. vLLM's own
-        use_memory_pool exit works around this by snapshotting the pool and
-        releasing every allocated_size==0 block by hand. We run the same
-        release here, which returns the physical pages cleanly (single unmap,
-        popped from pointer_to_data) with no double-unmap. discard() is the
-        wrong primitive: it marks blocks asleep and later double-unmaps.
+        (pytorch/pytorch#145168), so the pages are not returned. This method
+        instead pops the kv_cache MemPool out of the allocator and destroys
+        it in two phases (MemPool first, then its allocator), which unmaps
+        each block once through the free callback. Releasing blocks by hand
+        races that destructor and double-frees, and discard() is the wrong
+        primitive: it marks blocks asleep and later double-unmaps.
         """
         import gc
 

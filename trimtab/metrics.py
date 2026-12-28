@@ -7,9 +7,11 @@ estimated from the bucket deltas between samples, which is the same
 interpolation Prometheus itself uses for histogram_quantile.
 
 Metric names differ per engine, so a name map turns engine names into the
-gate vocabulary (error_rate, p99_ttft_ms, throughput). Missing metrics stay
-missing rather than defaulting to zero, so a gate on an absent metric fails
-loudly instead of passing silently.
+gate vocabulary. sample() emits running, queued, throughput, the p50, p95 and
+p99 of TTFT and end-to-end latency in ms (p99_ttft_ms, p50_e2e_ms, ...) and
+the request counts behind them (ttft_requests, e2e_requests). It does not
+compute an error rate. Missing metrics stay missing rather than defaulting to
+zero, so a gate on an absent metric fails loudly instead of passing silently.
 """
 import re
 import time

@@ -62,33 +62,56 @@ bracket idiom (`vllm [s]erve`) so it cannot match its own invocation.
 
 ## vLLM warm reinit, and the four things that made it work
 
-The warm path works on vLLM too, measured on H100 with vLLM 0.28.0. Four
-findings, each a real dead end before the fix.
+The warm path works on vLLM 0.28.0. Three reinits in a row are measured on
+H100, in bench/results/h100-vllm-warm.json and in the `warm_reinit` section
+of h100-vllm.json. The worker side is engine/vllm/reinit_worker_body.py
+(`trimtab_release_kv`) and the core side is engine/vllm/reinit_core_body.py
+(`trimtab_reinit`). Four findings, each a real dead end before the fix.
 
 Dropping references does not free the KV pool. torch.cuda.empty_cache()
 errors on a pluggable allocator (pytorch/pytorch#145168), so the pages stay
-mapped. The release that works is the one vLLM's own use_memory_pool exit
-uses: tear down the kv_cache MemPool object.
+mapped. Releasing the free blocks by hand, the way the exit of vLLM's
+use_memory_pool does, races the MemPool destructor and double-frees. What
+works is destroying the kv_cache MemPool object itself.
 
 discard() is the wrong primitive. CuMemAllocator.discard unmaps a tag's pages
 but leaves the blocks is_asleep in the pool, and the later MemPool destructor
-or an allocator eviction unmaps them again, an MMU fault. The fix is to drop
-the KV references, then destruct the kv_cache MemPool two-phase the way
-release_pools does (drop the MemPool while the allocator is still held, gc,
-then drop the allocator), which releases each block once through the free
-callback. That frees 35.7 GiB cleanly.
+or an allocator eviction unmaps them again, an MMU fault. The worker instead
+clears the captured CUDA graphs, drops the model runner's KV references, pops
+the `kv_cache` entry out of CuMemAllocator.allocator_and_pools, and destroys
+it in two phases: the MemPool first while its allocator is still held, a gc
+pass, then the allocator. Each block is released once through the free
+callback.
 
 Do not refresh the memory snapshot. The profiler measures non_kv_cache_memory
 as consumption relative to init_snapshot, which is captured at boot before the
-weights load. Refreshing it after the weights are resident drops the 30 GiB of
-weights from that accounting, so the profiler oversizes the new pool (825k
-tokens at util 0.7 versus 452k at boot 0.85) and OOMs. Keep the boot snapshot.
+weights load. Refreshing it after the weights are resident drops the weights
+from that accounting, so the profiler oversizes the new pool and the rebuild
+runs out of memory. The worker leaves the boot snapshot alone.
 
 Lift the per-process memory fraction. vLLM caps the process at
-gpu_memory_utilization through set_per_process_memory_fraction. Lift it to 1.0
-before the rebuild, the profiler sizes the new pool against device free
-memory, not that guard.
+gpu_memory_utilization through set_per_process_memory_fraction. The worker
+sets it to 1.0 before the rebuild, since the profiler sizes the new pool
+against device free memory, not that guard.
 
-With those, three consecutive resizes on H100 each freed the pool in ~0.2 s
-and rebuilt in 8 to 10 s, serving a generation after each. A warm relaunch on
-the same GPU is 86 s, a cold one 391 s.
+After the release, EngineCore writes the new gpu_memory_utilization,
+max_num_seqs and max_num_batched_tokens into its configs, calls
+_initialize_kv_caches, and replaces the scheduler with a new one of the same
+class. If the rebuild raises, it releases again and rebuilds with the previous
+values. The route refuses without --enable-sleep-mode and while the scheduler
+has requests.
+
+What the two H100 files record. The release took 0.204 to 0.334 s and the
+rebuild 7.924 to 9.864 s over the six reinits, and a generation was served
+after each. Both boots of that run took 70 and 75 s, which is the relaunch
+this path avoids. docs/results.md has every row.
+
+What they do not record. `freed_gib` is null in both files, so the amount of
+memory the release returned is not in the repo. Earlier versions of this note
+gave 35.7 GiB freed, about 30 GiB of weights, a pool oversized to 825k tokens
+against 452k at boot, and a relaunch of 86 s warm and 391 s cold. Those came
+from the debugging session and no file under bench/results holds them. The
+block count read 746 at boot and 742 or 743 after each reinit, so the files
+do not show the pool size following gpu_memory_utilization either.
+bench/results/b200-vllm.log ends with the warm reinit bench raising on an
+HTTP 500 from the engine, so the path is unproven on B200.
