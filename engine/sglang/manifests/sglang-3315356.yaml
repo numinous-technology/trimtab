@@ -1,7 +1,9 @@
 # trimtab knob manifest for SGLang master commit 3315356 (2026-09-01).
-# klass is hot or cold. hot means the scheduler loop reads the value every
-# step and trimtab can change it live. cold means the value is baked into
-# GPU memory layout or graph capture at boot and needs a reinit.
+# klass is hot, warm, cold or deferred. hot means the scheduler loop reads the
+# value every step and trimtab can change it live. warm means the engine
+# rebuilds the KV pool in place with the weights resident. cold means the
+# value is baked into GPU memory layout or graph capture at boot and needs a
+# relaunch. deferred means not hot in this engine version, with the reason.
 # verified_at records the scheduler.py line where the per-step read was
 # confirmed, since a knob is only hot if the loop actually reads it.
 

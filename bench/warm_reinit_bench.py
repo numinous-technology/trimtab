@@ -1,11 +1,12 @@
-"""Measure warm reinit on a live SGLang server.
+"""Measure warm reinit on a live SGLang or vLLM server.
 
 Three reinits in a row, each followed by a real generation to prove the
 rebuilt pools and graphs serve. Records the engine's own timings (free and
 rebuild) and the wall time from the control call to the first token after.
 Compare with boot_patched_s from pod_run.sh, which is what a relaunch costs.
 
-    python3 bench/warm_reinit_bench.py --base http://127.0.0.1:30000 --out warm.json
+    python3 bench/warm_reinit_bench.py --engine sglang --base http://127.0.0.1:30000 --out warm.json
+    python3 bench/warm_reinit_bench.py --engine vllm   --base http://127.0.0.1:8000  --out warm.json
 """
 import argparse
 import json

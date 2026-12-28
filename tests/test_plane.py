@@ -141,7 +141,7 @@ def test_new_hot_knobs_bad_values_rejected_at_manifest_and_engine(engine):
 def test_warm_reinit_on_sglang_adapter(engine):
     name, url, state = engine
     if name != "sglang":
-        pytest.skip("warm reinit is an sglang path today")
+        pytest.skip("sglang path")
     a = make_adapter(name, url)
     before = a.read_raw()["max_total_num_tokens"]
     r = a.reinit_warm({"max_total_tokens": before // 2, "max_running_requests": 4})

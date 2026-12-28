@@ -10,13 +10,15 @@ tick, and records why.
 Gates are data. Each gate names a metric and a bound relative to baseline or
 absolute, so policy changes never need code changes.
 
-    {"metric": "error_rate",  "max_abs": 0.01}
+    {"metric": "queued",      "max_abs": 64}
     {"metric": "p99_ttft_ms", "max_ratio": 1.25}
     {"metric": "throughput",  "min_ratio": 0.9}
 
 A MetricsSource is anything with sample(replica_id) -> dict of floats. The
 orchestrator averages samples per side over the window. The bench harness, a
-Prometheus scraper, or a test stub all fit.
+Prometheus scraper, or a test stub all fit. A gate can only pass on a metric
+its source supplies. The Prometheus scraper in metrics.py supplies the three
+above and no error rate, so an error_rate gate needs a source that has one.
 """
 import time
 

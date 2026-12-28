@@ -251,10 +251,11 @@ generation under its own region tag), rebuilds pools, attention backends and
 graphs at the new size, and rewires every scheduler component to the new
 objects. Weights stay on the GPU. Three consecutive resizes, each followed by
 a served generation, took 31 to 32 s call to first token with prefill CUDA
-graphs on and 2.0 to 2.4 s with them off. Freeing took under 0.6 s. A
-relaunch on the same GPU is 56 s warm and 141 to 181 s cold. vLLM's warm path
-is not built, the mechanism (CuMemAllocator under sleep mode) is identified
-in the README.
+graphs on and 2.0 to 2.4 s with them off. Freeing took under 0.6 s. Both
+boots of that run took 56 s. The vLLM warm path is built as well. Workers
+destroy the kv_cache pool that CuMemAllocator holds under sleep mode, and
+EngineCore rebuilds the KV caches and the scheduler. It is measured on H100.
+docs/results.md has every reinit row for both engines.
 
 M3, store with versioning and rollback. Built. One class runs on SQLite or
 Postgres from the same schema, tested against a real Postgres. trimtab.server
@@ -266,12 +267,15 @@ cluster.
 M4, canary orchestrator. Built. Per-replica overrides put a candidate on a
 subset, a Prometheus scraper turns engine metrics into rates and quantiles,
 gates are data, pass promotes to the group, fail reverts, and every gate
-produces a finding so a reviewer sees what was checked.
+produces a finding so a reviewer sees what was checked. The scraper emits
+throughput, running and queued counts, and TTFT and end-to-end latency
+quantiles. Error rate, TPOT and speculative accept rate from the plan above
+are not computed, and a gate on a metric with no sample fails the canary.
 
 M5, vLLM. Done alongside M1 rather than after, since reading vLLM main showed
 the same shape as SGLang (caps snapshotted at init, read per step, an existing
 utility RPC dispatched by method name). Patch, manifest, adapter, and tests
-exist. GPU verification pending with the rest.
+exist. Verified on H100, RTX PRO 6000 and B200, see docs/results.md.
 
 ## Open source plan
 

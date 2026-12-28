@@ -3,17 +3,31 @@
 Change SGLang and vLLM scheduler settings while the server runs. No restart,
 weights never leave the GPU.
 
-- Concurrency cap, queue limit, prefill size, schedule policy, log level change
-  live in about 15 ms. Was a full redeploy.
-- KV pool resize with weights resident in 2 s on SGLang, 8 to 10 s on vLLM.
-  Was a 1 to 7 minute redeploy plus a weight reload.
-- Zero dropped requests across every run, measured on H100, RTX PRO 6000, and
-  B200 with both engines.
-- Every scheduler knob is live or seconds-warm. Only changing the weights
-  themselves (parallelism, quantization, the model) still needs a restart.
-- A patch of about 100 lines per engine, upstream PRs open on both
-  ([sglang #37661](https://github.com/sgl-project/sglang/pull/37661),
-  [vllm #55018](https://github.com/vllm-project/vllm/pull/55018)).
+<!-- bench:headline start -->
+- The concurrency cap, queue limit, prefill size, schedule policy and log level change on a
+  running server. The median time for the engine to acknowledge a cap change was 15.95 to 24.36 ms
+  across the 6 runs below.
+- The KV pool is torn down and rebuilt with the weights still on the GPU. From the control
+  call to the first token served afterwards it took 2.01 to 2.41 s on SGLang with
+  prefill CUDA graphs off (`rtx6000-sglang-warm-noprefillgraph.json`),
+  31.13 to 32.15 s with them on (`rtx6000-sglang-warm.json`, `rtx6000-sglang.json`),
+  and 8.42 to 10.44 s on vLLM (`h100-vllm-warm.json`, `h100-vllm.json`).
+- The same engines took 55 to 569 s to boot on the same machines, which is what a
+  restart costs before image pull and pod scheduling.
+- 0 of 3,340 generation requests failed while the cap was being changed under load,
+  across 6 runs on H100, RTX PRO 6000 and B200 with both engines.
+- The hot-knob patch is 125 inserted lines on SGLang and 100 on vLLM
+  (`docs/upstream/*.patch`). With warm reinit it is 339 and 252
+  (`engine/*/patches/*.patch`).
+<!-- bench:headline end -->
+
+Upstream PRs are open on both engines
+([sglang #37661](https://github.com/sgl-project/sglang/pull/37661),
+[vllm #55018](https://github.com/vllm-project/vllm/pull/55018)).
+
+The bullets above and the tables under [Measured](#measured) are written by
+`bench/summarize.py` from the files in `bench/results`. Each row names its
+file, and the test suite fails if this page and those files disagree.
 
 A trim tab is the small surface on a ship's rudder that steers the rudder
 that steers the ship. trimtab is a small patch and a control plane that steer
@@ -23,8 +37,9 @@ inference engines without restarting them.
 
 Inference engines read their flags once at startup. To change a concurrency
 cap, a queue limit, or a prefill chunk size you kill the process and reload
-the weights. On the machines in this repo that costs one to seven minutes per
-change. Tuning becomes an offline chore and every experiment pays a reboot.
+the weights. The [boot table](#what-a-restart-costs) has what that cost on
+the machines in this repo. Tuning becomes an offline chore and every
+experiment pays a reboot.
 
 Most of those settings are plain scheduler state. Nothing on the GPU is
 allocated when they change. They are startup flags because nobody wired a
@@ -42,10 +57,9 @@ a `POST /set_internal_state` route that fans out to every scheduler rank,
 guarded by an allowlist of five niche keys. vLLM dispatches utility RPCs to
 `EngineCore` by method name. The patch adds a handler on each side that takes
 the new value, checks it against the ceiling the engine sized memory for at
-boot, and writes it. The scheduler picks it up on its next step. The SGLang
-patch is about 70 lines. The vLLM patch is about 90 and needs the server to
-run with `VLLM_SERVER_DEV_MODE=1`, the same gate vLLM puts on its own dev
-routes.
+boot, and writes it. The scheduler picks it up on its next step. The vLLM
+routes need the server to run with `VLLM_SERVER_DEV_MODE=1`, the same gate
+vLLM puts on its own dev routes.
 
 The patches are scheduler-level Python with no kernels and no
 architecture-specific code, so trimtab runs on any GPU the engine runs on.
@@ -55,13 +69,12 @@ architecture-specific code, so trimtab runs on any GPU the engine runs on.
 trimtab supports the knobs in the manifests and nothing else. Every other flag
 is set at launch as before. Knobs come in three classes. Hot changes live.
 Warm rebuilds the KV pool in place with weights resident. Cold relaunches.
+The manifests under `engine/<engine>/manifests` give the class of every knob.
 
 ### Hot knobs, changed live
 
 A knob is hot only after the line where the scheduler reads it on every step
-has been checked in the engine source. That line is the last column. Every
-knob below was set, read back, and restored on a live engine on real hardware
-(the knob sweep in the results).
+has been checked in the engine source. That line is the last column.
 
 | engine | knob | allowed values | per-step read |
 |---|---|---|---|
@@ -77,6 +90,13 @@ knob below was set, read back, and restored on a live engine on real hardware
 | vllm 0.28.0 | long_prefill_token_threshold | 0 or more | v1/core/sched/scheduler.py 441, 598, 992 |
 | vllm 0.28.0 | log_level | DEBUG, INFO, WARNING, ERROR | every log call |
 
+The knob sweep set each of these on a live engine and read it back. It ran
+for every SGLang knob on RTX PRO 6000 (`rtx6000-sglang.json`) and for every
+vLLM knob on H100 and B200 (`h100-vllm.json`, `b200-vllm.json`). The other
+three runs exercised the concurrency cap alone. The sweep put a knob back
+where the engine reported a boot value for it. `docs/results.md` has the row
+for each knob.
+
 SGLang's five upstream keys (pp_max_micro_batch_size, two speculative accept
 thresholds, two dspark controls) still work through the same route.
 
@@ -90,100 +110,176 @@ deadlines are per-request parameters.
 
 ### Warm knobs, rebuilt in place with weights resident
 
-Both engines, measured. The engine drains, frees the KV pool and CUDA graphs,
-rebuilds pools, backends and graphs at the new size, and rewires the
-scheduler. The weights never move. SGLang needs `--enable-memory-saver`, vLLM
-needs `--enable-sleep-mode`, both of which the supervisor and bench add.
+A warm reinit tears down the KV pool and the captured CUDA graphs and builds
+them again inside the running engine process. The weights stay on the GPU.
+Both engines refuse the call while requests are in flight. The adapter
+retries a busy engine 20 times, half a second apart (`trimtab/adapters.py`),
+and nothing drains traffic for you.
 
-On SGLang, `mem_fraction_static` and `max_total_num_tokens` (the
-KV pool size), and raising the `max_running_requests` ceiling. The engine
-drains, unmaps the old KV pool and CUDA graphs through its own memory saver,
-rebuilds pools, attention backends and graphs at the new size, and rewires
-every scheduler component to the new objects. The 29 GB of weights never move.
-Needs the server launched with `--enable-memory-saver`, which the supervisor
-and bench add for SGLang. The supervisor tries this path before a relaunch.
+On SGLang the call rides the hot-knob route, `POST /set_internal_state` with
+`reinit.` in front of each key, and reaches every rank. The engine accepts
+`mem_fraction_static`, `max_total_tokens`, `kv_cache_dtype` and
+`max_running_requests`. It pauses the memory saver's `kv_cache` and
+`cuda_graph` regions, which unmaps their physical pages, runs the engine's
+own pool, attention backend and CUDA graph initialisers at the new size, and
+points every scheduler component at the new objects. If the rebuild raises,
+it rebuilds at the previous size and reports the error. It refuses unless the
+server was launched with `--enable-memory-saver`. The code is
+`engine/sglang/reinit_body.py`.
 
-On vLLM, `gpu_memory_utilization` (the KV pool size), co-changing
-`max_num_seqs` in the same rebuild.
+On vLLM the call is `POST /trimtab/reinit`, on the dev router that serves the
+hot knobs. The engine accepts `gpu_memory_utilization`, `max_num_seqs` and
+`max_num_batched_tokens`, and refuses unless the server was launched with
+`--enable-sleep-mode`. It works in two steps.
 
-Measured, three consecutive resizes each followed by a served generation.
-SGLang on RTX PRO 6000: 31 to 32 s call to first token with prefill CUDA
-graphs on (29 s of that is capturing them), 2.0 to 2.4 s with them off
-(`--disable-prefill-cuda-graph`), freeing under 0.6 s. vLLM on H100: 8.3 to
-10.1 s call to first token, freeing 35.7 GiB in ~0.2 s. A relaunch on the same
-GPU is 56 to 86 s warm, 141 to 391 s cold.
+1. Every worker releases the KV cache (`engine/vllm/reinit_worker_body.py`).
+   The worker clears the captured CUDA graphs and the dispatcher's graph
+   keys, drops the model runner's KV references, then takes the `kv_cache`
+   pool out of vLLM's `CuMemAllocator` and destroys the pool before its
+   allocator. It lifts the per-process memory cap to 1.0 and keeps the memory
+   snapshot taken at boot, so the next sizing still counts the weights.
+2. `EngineCore` rebuilds (`engine/vllm/reinit_core_body.py`). It writes the
+   new values into the cache and scheduler configs, calls vLLM's own
+   `_initialize_kv_caches`, and replaces the scheduler with a new one of the
+   same class built on the new KV cache config. If that raises, it releases
+   again, rebuilds with the previous values, and reports the error.
+
+There are two ways to reach a warm reinit. The supervisor tries one when a
+version changes only fields the adapter can reinit and the engine is alive,
+and relaunches if the engine refuses. Through a version that covers
+`mem_fraction_static`, `max_total_num_tokens` and `kv_cache_dtype` on SGLang
+and `gpu_memory_utilization` on vLLM. (`kv_cache_dtype` is cold in the SGLang
+manifest, and SGLang's reinit accepts it, so the supervisor tries it in place
+before relaunching.) The caps (`max_running_requests`,
+`max_num_seqs`, `max_num_batched_tokens`) are hot in the manifests, so a
+version sends them down the hot path, where the engine holds them under the
+ceiling. Raising a ceiling in the same rebuild takes the second way, a direct
+`reinit_warm` call on the adapter from Python. `bench/warm_reinit_bench.py`
+does that. The supervisor and `bench/pod_run.sh` add `--enable-memory-saver`
+and `--enable-sleep-mode` to the launch command themselves.
+
+The [warm reinit table](#warm-reinit) has the timings.
 
 ### Cold knobs, changed by relaunch
 
 These are existing engine flags baked into GPU memory or graph capture at
-boot. trimtab does not make them hot. The supervisor knows which they are and,
-when a desired version changes one, drains, stops the engine, relaunches with
-the new flag, waits for health, and re-applies the hot knobs. A cold knob
-missing from its table is refused, not guessed.
+boot. trimtab does not make them hot. When a desired version changes one, the
+supervisor waits `--drain` seconds (0 unless you set it), stops the engine,
+relaunches with the new flag, waits for health, and re-applies the hot knobs.
 
 | engine | cold knobs the supervisor relaunches with |
 |---|---|
-| sglang | tp_size, ep_size, quantization, kv_cache_dtype, cuda_graph_max_bs, attention_backend, page_size, speculative_algorithm, speculative_draft_model_path |
-| vllm | tensor_parallel_size, quantization, kv_cache_dtype, max_model_len, cuda_graph_sizes, speculative_config |
+| sglang | tp_size, ep_size, quantization, kv_cache_dtype, cuda_graph_max_bs, attention_backend, page_size, speculative_algorithm, speculative_draft_model_path, speculative_num_steps, speculative_num_draft_tokens, watchdog_timeout |
+| vllm | tensor_parallel_size, quantization, kv_cache_dtype, max_model_len, cuda_graph_sizes, speculative_config, num_speculative_tokens |
+
+Each knob maps to one launch flag in `COLD_FLAGS` in `trimtab/supervisor.py`,
+checked against the argument definitions of the pinned engine commit. The
+warm knobs are in
+that table too, since a refused warm reinit and a crashed engine both end in
+a relaunch. A version with a knob the table does not cover is refused before
+the engine is touched. The engine keeps serving the last applied version and
+the replica reports `failed`.
 
 A redeploy is image pull, weight download, pod scheduling, and engine boot.
 The supervisor's relaunch skips the first three and pays the boot against
-weights already on local disk. Measured below, that boot took 55 to 281
-seconds. These knobs change the weights' own layout (parallelism,
-quantization) or the model itself, so the pool-only warm path cannot cover
-them.
+weights already on local disk. These knobs change the weights' own layout
+(parallelism, quantization) or the model itself, so the pool-only warm path
+cannot cover them.
 
 ## Measured
 
-We started a real SGLang or vLLM server on one GPU, kept it busy with 32
-concurrent generation requests, and changed its concurrency cap twenty times
-while it ran. The server acknowledged each change in about 15 ms. On SGLang
-the new cap was in force in under a tenth of a second. Not one request failed.
-A restart on the same machines takes one to seven minutes.
+Each run is one GPU, one engine and Qwen/Qwen3.8-27B-FP8, driven by
+`bench/pod_run.sh`. Every file named in this section is in `bench/results`.
+`docs/results.md` is generated from the same files and adds the row for each
+knob and each reinit.
 
-The bench. One GPU, Qwen/Qwen3.8-27B-FP8. 32 threads keep about 32
-generation requests in flight. The bench sets the cap to 8, then back to its
-boot value, twenty times, two seconds apart. For each change it records the
-time until the server acknowledges the command (API) and the time until the
-scheduler reports the new cap as in force (effect). Generation requests that
-fail during the run count as dropped. p50 and p95 are over the twenty
-changes.
+### Hot swap under load
 
-| GPU | engine | boot cap | changes ok | API p50 ms | API p95 ms | effect p50 ms | effect p95 ms | requests completed | dropped |
-|---|---|---|---|---|---|---|---|---|---|
-| H100 80GB | sglang 0.5.18 | 24 | 20/20 | 16 | 50 | 87 | 126 | 489 | 0 |
-| RTX PRO 6000 Blackwell | sglang 0.5.18 | 33 | 20/20 | 19 | 32 | 79 | 100 | 429 | 0 |
-| B200 | sglang 0.5.18 | 80 | 20/20 | 17 | 48 | 78 | 124 | 806 | 0 |
-| H100 80GB | vllm 0.28.0 | 256 | 20/20 | 17 | 80 | 347 | 1296 | 531 | 0 |
-| RTX PRO 6000 Blackwell | vllm 0.28.0 | 256 | 20/20 | 20 | 40 | 1304 | 2664 | 444 | 0 |
-| B200 | vllm 0.28.0 | 256 | 20/20 | 12 | 18 | 649 | 1529 | 947 | 0 |
+`bench/hot_swap_bench.py` starts 32 threads that keep generation requests in
+flight, then sets the concurrency cap to 8 and back to its boot value, twenty
+changes two seconds apart. For each change it records the time until the
+engine acknowledges the command (API) and the time until the scheduler
+reports the new cap as in force (effect). p50 is the median of the twenty
+changes and p95 is the nineteenth of them in sorted order. A generation
+request that raises during the run counts as failed.
 
-vLLM's effect number is larger because vLLM asserts on every step that no
+<!-- bench:hot-swap start -->
+| source | GPU | engine | boot cap | changes ok | API p50 ms | API p95 ms | effect p50 ms | effect p95 ms | requests completed | failed |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `b200-sglang.json` | NVIDIA B200 | sglang 0.5.18 | 80 | 20/20 | 16.64 | 47.96 | 78.39 | 123.82 | 806 | 0 |
+| `b200-vllm.json` | NVIDIA B200 | vllm 0.28.0 | 256 | 20/20 | 24.36 | 82.08 | 140.41 | 1114.59 | 661 | 0 |
+| `h100-sglang.json` | NVIDIA H100 80GB HBM3 | sglang 0.5.18 | 24 | 20/20 | 15.95 | 49.99 | 87.28 | 126.38 | 489 | 0 |
+| `h100-vllm.json` | NVIDIA H100 80GB HBM3 | vllm 0.28.0 | 256 | 20/20 | 18.81 | 62.11 | 325.39 | 1152.01 | 516 | 0 |
+| `rtx6000-sglang.json` | NVIDIA RTX PRO 6000 Blackwell Server Edition | sglang 0.5.18 | 33 | 20/20 | 16.78 | 29.73 | 66.99 | 100.01 | 424 | 0 |
+| `rtx6000-vllm.json` | NVIDIA RTX PRO 6000 Blackwell Server Edition | vllm 0.28.0 | 256 | 20/20 | 20.21 | 40.47 | 1304.39 | 2663.86 | 444 | 0 |
+
+Split by direction, from the per-change rows in the same files. Lowering the cap was in force after
+50 to 139 ms on SGLang and 178 to 3872 ms on vLLM.
+Raising it back took 43 to 127 ms on SGLang and 55 to 133 ms on vLLM.
+<!-- bench:hot-swap end -->
+
+vLLM takes longer to lower the cap because it asserts on every step that no
 more requests are running than the cap allows. A lower cap cannot fully apply
 until enough in-flight requests finish. trimtab stops new admissions at once
 and tightens the enforced cap as requests complete. The bench measures the
-enforced value, so the drain is in the number. Raising the cap is immediate on
-both engines. SGLang applies a lower cap immediately and lets in-flight
-requests finish above it.
+enforced value, so the drain is in the number. SGLang applies a lower cap
+immediately and lets in-flight requests finish above it.
 
-What a restart costs on the same machines. Cold disk is the first boot after
-downloading weights. Warm cache is the second boot of the same weights, which
-is what the supervisor pays for a cold knob.
+### What a restart costs
 
-| GPU | engine | boot, cold disk | boot, warm cache |
-|---|---|---|---|
-| H100 80GB | sglang | 147 s | 146 s |
-| RTX PRO 6000 Blackwell | sglang | 141 s | 56 s |
-| B200 | sglang | 428 s | 281 s |
-| H100 80GB | vllm | 321 s | 75 s |
-| RTX PRO 6000 Blackwell | vllm | 60 s | 55 s |
-| B200 | vllm | 166 s | 86 s |
+`bench/pod_run.sh` boots the engine twice before the bench and times each
+boot from process start to a 200 from `/health`. It applies the patch between
+the two. Weight download is how long the fetch took at the start of the run,
+and a value near zero means the weights were already on the pod's disk. The
+second boot is what the supervisor pays to change a cold knob.
 
-Per-change rows and the HTTP status of every control call are in
-`bench/results`. `docs/results.md` is generated from those files.
-`docs/environment-notes.md` records the environment problems the runs hit
-(image entrypoints, driver floors, SM120 attention, hybrid model caps) and how
-the scripts handle each.
+<!-- bench:boot start -->
+| source | GPU | engine | weight download s | first boot s | second boot s |
+|---|---|---|---|---|---|
+| `b200-sglang.json` | NVIDIA B200 | sglang 0.5.18 | 106 | 428 | 281 |
+| `b200-vllm.json` | NVIDIA B200 | vllm 0.28.0 | 2 | 569 | 213 |
+| `h100-sglang.json` | NVIDIA H100 80GB HBM3 | sglang 0.5.18 | 1 | 147 | 146 |
+| `h100-vllm.json` | NVIDIA H100 80GB HBM3 | vllm 0.28.0 | 1 | 75 | 70 |
+| `rtx6000-sglang.json` | NVIDIA RTX PRO 6000 Blackwell Server Edition | sglang 0.5.18 | 0 | 56 | 56 |
+| `rtx6000-vllm.json` | NVIDIA RTX PRO 6000 Blackwell Server Edition | vllm 0.28.0 | 0 | 60 | 55 |
+<!-- bench:boot end -->
+
+### Warm reinit
+
+`bench/warm_reinit_bench.py` does three reinits in a row on a live server and
+serves a generation after each. Pool is `max_total_num_tokens` on SGLang and
+`num_gpu_blocks` on vLLM. Call to first token runs from the control call to
+the end of that 16-token generation. Free and rebuild are the engine's own
+timers.
+
+<!-- bench:warm start -->
+| source | engine | reinits ok | pool at boot | pool after each reinit | cap after each reinit | call to first token s | engine free s | engine rebuild s |
+|---|---|---|---|---|---|---|---|---|
+| `h100-vllm-warm.json` | vllm | 3/3 | 746 blocks | 742, 743, 742 | 256, 128, 256 | 10.4, 8.57, 9.85 | 0.204, 0.234, 0.219 | 9.864, 8.07, 9.368 |
+| `h100-vllm.json` `warm_reinit` | vllm | 3/3 | 746 blocks | 742, 743, 742 | 256, 128, 256 | 10.44, 8.42, 9.54 | 0.334, 0.233, 0.21 | 9.841, 7.924, 9.065 |
+| `rtx6000-sglang-warm-noprefillgraph.json` | sglang | 3/3 | 445546 tokens | 263594, 111386, 111386 | 33, 16, 16 | 2.01, 2.4, 2.41 | 0.083, 0.506, 0.512 | 1.552, 1.522, 1.52 |
+| `rtx6000-sglang-warm.json` | sglang | 3/3 | 445546 tokens | 220234, 111386, 111386 | 33, 16, 16 | 31.75, 31.81, 32.02 | 0.083, 0.533, 0.568 | 31.311, 30.923, 31.096 |
+| `rtx6000-sglang.json` `warm_reinit` | sglang | 3/3 | 445546 tokens | 220234, 111386, 111386 | 33, 16, 16 | 31.13, 32.12, 32.15 | 0.089, 0.532, 0.561 | 30.683, 31.236, 31.234 |
+<!-- bench:warm end -->
+
+What these files do and do not show.
+
+- SGLang warm reinit ran on RTX PRO 6000 and vLLM warm reinit ran on H100.
+  The two `rtx6000-sglang-warm*.json` files and `h100-vllm-warm.json` hold
+  the reinit rows alone. The GPU, and whether prefill CUDA graphs were on,
+  are in the file name and nowhere inside the file.
+- On vLLM the block count stayed within a few blocks of its boot value while
+  `gpu_memory_utilization` went from 0.85 to 0.7, 0.6 and back. The files
+  show the pool torn down and rebuilt, a generation served after each
+  rebuild, and `max_num_seqs` changed in the same call. They do not show the
+  pool size following the setting.
+- `b200-vllm.log` is from a later run than `b200-vllm.json`. It ends with the
+  warm reinit bench raising on an HTTP 500 from the engine, and no vLLM warm
+  reinit result exists for B200.
+
+`docs/results.md` lists the rest. `docs/environment-notes.md` records the
+environment problems the runs hit (image entrypoints, driver floors, SM120
+attention, hybrid model caps) and how the scripts handle each.
 
 ## Quickstart
 
@@ -211,18 +307,11 @@ python3 -m trimtab.cli set --engine vllm --url http://localhost:8000 max_num_seq
 ```
 
 `--enable-memory-saver` (SGLang) and `--enable-sleep-mode` (vLLM) are only
-needed for warm reinit; hot knobs work without them. **docs/running.md** has
+needed for warm reinit, hot knobs work without them. **docs/running.md** has
 version-drift handling, reverting, the SM120 and hybrid-model flags, and how
 to verify the warm path.
 
-Change a knob on a live server.
-
-```
-python3 -m trimtab.cli set --engine sglang --url http://localhost:30000 max_running_requests=64
-python3 -m trimtab.cli set --engine vllm   --url http://localhost:8000  max_num_seqs=64
-```
-
-Or version the change and let a daemon apply it. Every version is kept, and
+Version the change and let a daemon apply it. Every version is kept, and
 rollback points the group at an older one. `--db` takes a SQLite path, a
 `postgresql://` dsn, or the `http://` address of a trimtab.server.
 
@@ -234,7 +323,10 @@ python3 -m trimtab.cli rollback --db t.db --group prod 1
 ```
 
 Canary a candidate on one replica. Gates are data. Pass promotes to the group,
-fail reverts the canary replica.
+fail reverts the canary replica. The Prometheus scraper in
+`trimtab/metrics.py` supplies `throughput`, `running`, `queued`, and the p50,
+p95 and p99 of time to first token and end-to-end latency. A gate on a metric
+the scraper does not supply fails the canary.
 
 ```
 python3 -m trimtab.cli canary start --db t.db --group prod --engine sglang --replicas r0,r1,r2 \
@@ -244,8 +336,8 @@ python3 -m trimtab.cli canary start --db t.db --group prod --engine sglang --rep
 python3 -m trimtab.cli canary observe --db t.db --group prod --engine sglang --replicas r0,r1,r2 --metrics ... 1
 ```
 
-Run the engine under the supervisor. Hot knobs apply live, cold knobs
-relaunch.
+Run the engine under the supervisor. Hot knobs apply live, warm knobs are
+rebuilt in place, cold knobs relaunch.
 
 ```
 python3 -m trimtab.cli supervise --db t.db --group prod --engine sglang \
@@ -284,258 +376,51 @@ python3 -m pytest tests/
 DRY=1 ENGINE=sglang OUT=/tmp/r bash bench/pod_run.sh
 ```
 
-Reproduce a measured cell. Results land in `bench/results`.
+Reproduce a measured cell, then regenerate this page's tables and
+`docs/results.md` from what landed in `bench/results`.
 
 ```
 bench/launch_runpod.sh h100 sglang
 bench/launch_runpod.sh rtx6000 vllm
 modal run bench/launch_modal_b200.py
 modal run bench/launch_modal_b200_vllm.py
+python3 bench/summarize.py
 ```
 
 ## What is in the repo
 
 ```
 engine/<engine>/apply_patch.py   patcher for installed trees, refuses when anchors do not match
+engine/<engine>/reinit*_body.py  the warm reinit methods the patcher inserts
 engine/<engine>/patches/         patch files derived from the patcher against pinned upstream commits
-engine/<engine>/manifests/       hot, cold, deferred classification per engine version
-trimtab/adapters.py              one call shape for both engines
+engine/<engine>/manifests/       hot, warm, cold, deferred classification per engine version
+trimtab/adapters.py              one call shape for both engines, hot set and warm reinit
 trimtab/manifest.py              loads manifests, validates values at the boundary
-trimtab/store.py                 append-only SQLite versions, the table is the history
+trimtab/store.py                 append-only versions on SQLite or Postgres, the table is the history
 trimtab/reconciler.py            converges one replica on its desired version, no-op when there
 trimtab/canary.py                candidate on a subset, gates as data, promote or revert
 trimtab/metrics.py               Prometheus text to counter rates and histogram quantiles
-trimtab/supervisor.py            owns the engine process, hot live, cold by relaunch
+trimtab/supervisor.py            owns the engine process, hot live, warm in place, cold by relaunch
 trimtab/server.py                the store over HTTP, and RemoteStore with the Store interface
 trimtab/operator.py              Kubernetes operator, InferenceConfig to store, stdlib api client
 trimtab/cli.py                   set, get, propose, promote, rollback, canary, daemon, supervise
 trimtab/mock_engine.py           both control surfaces without a GPU
-tests/                           41 tests on CPU, plus Postgres and kind-cluster tests that run when those exist
-bench/                           bench, knob sweep, on-pod runner, RunPod and Modal launchers, results
+tests/                           run on CPU, plus Postgres and kind-cluster tests that run when those exist
+bench/                           bench, knob sweep, warm reinit bench, on-pod runner, launchers, results, summarize.py
 deploy/k8s/                      CRD, control plane and operator manifests, example object
-docs/upstream/                   ready-to-push patches for SGLang and vLLM with measured numbers in the messages
-docs/                            spec, results, environment notes
+docs/upstream/                   the hot-knob patch for each engine as one commit, and the state of both upstream PRs
+docs/                            spec, results, running guide, environment notes
 ```
 
 Tests cover the adapters, manifest validation, the store on SQLite and on a
 real Postgres, the network API and RemoteStore over the wire, the reconciler,
 canary over a three-replica mock fleet, metrics parsing, the supervisor
-against a real subprocess including cold relaunch and crash recovery, the
-operator against a real kind cluster, and the CLI end to end. The mock was corrected twice from the GPU runs. SGLang returns
-one bool per rank, and vLLM reports a target and an enforced cap separately.
-The mock now does both.
-
-## Cold knobs, changed by relaunch
-
-These are existing engine flags baked into GPU memory or graph capture at
-boot. trimtab does not make them hot. The supervisor knows which they are and,
-when a desired version changes one, drains, stops the engine, relaunches with
-the new flag, waits for health, and re-applies the hot knobs. A cold knob
-missing from its table is refused, not guessed.
-
-| engine | cold knobs the supervisor relaunches with |
-|---|---|
-| sglang | tp_size, ep_size, quantization, kv_cache_dtype, cuda_graph_max_bs, attention_backend, page_size, speculative_algorithm, speculative_draft_model_path |
-| vllm | tensor_parallel_size, quantization, kv_cache_dtype, max_model_len, cuda_graph_sizes, speculative_config |
-
-A redeploy is image pull, weight download, pod scheduling, and engine boot.
-The supervisor's relaunch skips the first three and pays the boot against
-weights already on local disk. Measured below, that boot took 55 to 281
-seconds. These knobs change the weights' own layout (parallelism,
-quantization) or the model itself, so the pool-only warm path cannot cover
-them.
-
-## Measured
-
-We started a real SGLang or vLLM server on one GPU, kept it busy with 32
-concurrent generation requests, and changed its concurrency cap twenty times
-while it ran. The server acknowledged each change in about 15 ms. On SGLang
-the new cap was in force in under a tenth of a second. Not one request failed.
-A restart on the same machines takes one to seven minutes.
-
-The bench. One GPU, Qwen/Qwen3.8-27B-FP8. 32 threads keep about 32
-generation requests in flight. The bench sets the cap to 8, then back to its
-boot value, twenty times, two seconds apart. For each change it records the
-time until the server acknowledges the command (API) and the time until the
-scheduler reports the new cap as in force (effect). Generation requests that
-fail during the run count as dropped. p50 and p95 are over the twenty
-changes.
-
-| GPU | engine | boot cap | changes ok | API p50 ms | API p95 ms | effect p50 ms | effect p95 ms | requests completed | dropped |
-|---|---|---|---|---|---|---|---|---|---|
-| H100 80GB | sglang 0.5.18 | 24 | 20/20 | 16 | 50 | 87 | 126 | 489 | 0 |
-| RTX PRO 6000 Blackwell | sglang 0.5.18 | 33 | 20/20 | 19 | 32 | 79 | 100 | 429 | 0 |
-| B200 | sglang 0.5.18 | 80 | 20/20 | 17 | 48 | 78 | 124 | 806 | 0 |
-| H100 80GB | vllm 0.28.0 | 256 | 20/20 | 17 | 80 | 347 | 1296 | 531 | 0 |
-| RTX PRO 6000 Blackwell | vllm 0.28.0 | 256 | 20/20 | 20 | 40 | 1304 | 2664 | 444 | 0 |
-| B200 | vllm 0.28.0 | 256 | 20/20 | 12 | 18 | 649 | 1529 | 947 | 0 |
-
-vLLM's effect number is larger because vLLM asserts on every step that no
-more requests are running than the cap allows. A lower cap cannot fully apply
-until enough in-flight requests finish. trimtab stops new admissions at once
-and tightens the enforced cap as requests complete. The bench measures the
-enforced value, so the drain is in the number. Raising the cap is immediate on
-both engines. SGLang applies a lower cap immediately and lets in-flight
-requests finish above it.
-
-What a restart costs on the same machines. Cold disk is the first boot after
-downloading weights. Warm cache is the second boot of the same weights, which
-is what the supervisor pays for a cold knob.
-
-| GPU | engine | boot, cold disk | boot, warm cache |
-|---|---|---|---|
-| H100 80GB | sglang | 147 s | 146 s |
-| RTX PRO 6000 Blackwell | sglang | 141 s | 56 s |
-| B200 | sglang | 428 s | 281 s |
-| H100 80GB | vllm | 321 s | 75 s |
-| RTX PRO 6000 Blackwell | vllm | 60 s | 55 s |
-| B200 | vllm | 166 s | 86 s |
-
-Per-change rows and the HTTP status of every control call are in
-`bench/results`. `docs/results.md` is generated from those files.
-`docs/environment-notes.md` records the environment problems the runs hit
-(image entrypoints, driver floors, SM120 attention, hybrid model caps) and how
-the scripts handle each.
-
-## Quickstart
-
-The patches are not upstream yet, so you apply them to the engine installed in
-your container. The patcher edits the installed tree in place, verifies every
-anchor, writes a `.trimtab-orig` backup, and refuses if the version differs.
-
-SGLang, end to end.
-
-```
-pip install -e /path/to/trimtab
-python3 engine/sglang/apply_patch.py                      # --check first to dry-run
-python3 -m sglang.launch_server --model-path <model> --port 30000 --enable-memory-saver
-python3 -m trimtab.cli set --engine sglang --url http://localhost:30000 max_running_requests=64
-```
-
-vLLM, end to end. `VLLM_SERVER_DEV_MODE=1` enables the routes,
-`--enable-sleep-mode` enables warm reinit.
-
-```
-pip install -e /path/to/trimtab
-python3 engine/vllm/apply_patch.py
-VLLM_SERVER_DEV_MODE=1 vllm serve <model> --served-model-name default --port 8000 --enable-sleep-mode
-python3 -m trimtab.cli set --engine vllm --url http://localhost:8000 max_num_seqs=64
-```
-
-`--enable-memory-saver` (SGLang) and `--enable-sleep-mode` (vLLM) are only
-needed for warm reinit; hot knobs work without them. **docs/running.md** has
-version-drift handling, reverting, the SM120 and hybrid-model flags, and how
-to verify the warm path.
-
-Change a knob on a live server.
-
-```
-python3 -m trimtab.cli set --engine sglang --url http://localhost:30000 max_running_requests=64
-python3 -m trimtab.cli set --engine vllm   --url http://localhost:8000  max_num_seqs=64
-```
-
-Or version the change and let a daemon apply it. Every version is kept, and
-rollback points the group at an older one. `--db` takes a SQLite path, a
-`postgresql://` dsn, or the `http://` address of a trimtab.server.
-
-```
-python3 -m trimtab.cli propose  --db t.db --group prod --reason "lower cap" max_running_requests=64
-python3 -m trimtab.cli promote  --db t.db --group prod 1
-python3 -m trimtab.cli daemon   --db t.db --group prod --engine sglang --url http://localhost:30000 --replica r0
-python3 -m trimtab.cli rollback --db t.db --group prod 1
-```
-
-Canary a candidate on one replica. Gates are data. Pass promotes to the group,
-fail reverts the canary replica.
-
-```
-python3 -m trimtab.cli canary start --db t.db --group prod --engine sglang --replicas r0,r1,r2 \
-    --metrics r0=http://a:30000/metrics r1=http://b:30000/metrics r2=http://c:30000/metrics \
-    2 --scope r0 --window 300 \
-    --gates '[{"metric":"p99_ttft_ms","max_ratio":1.25},{"metric":"throughput","min_ratio":0.9}]'
-python3 -m trimtab.cli canary observe --db t.db --group prod --engine sglang --replicas r0,r1,r2 --metrics ... 1
-```
-
-Run the engine under the supervisor. Hot knobs apply live, cold knobs
-relaunch.
-
-```
-python3 -m trimtab.cli supervise --db t.db --group prod --engine sglang \
-    --model Qwen/Qwen3.8-27B-FP8 --port 30000 --replica r0
-```
-
-Run the store as a service so daemons on other machines can reach it.
-
-```
-python3 -m trimtab.server --db postgresql://user:pw@host/trimtab --port 7070 --token secret
-python3 -m trimtab.cli daemon --db http://plane:7070 --token secret --group prod --engine sglang --url http://localhost:30000 --replica r0
-```
-
-On Kubernetes, an InferenceConfig object is the front door. The operator turns
-it into a version (or a canary) in the store and writes the store's view back
-into its status.
-
-```
-kubectl apply -f deploy/k8s/crd.yaml
-kubectl apply -f deploy/k8s/controlplane.yaml
-kubectl apply -f deploy/k8s/example-inferenceconfig.yaml
-kubectl get inferenceconfigs
-```
-
-Measure a live server under load.
-
-```
-python3 bench/hot_swap_bench.py --engine sglang --base http://localhost:30000 --iters 20
-```
-
-Try all of it without a GPU. The mock engine speaks both control surfaces.
-
-```
-python3 -m trimtab.mock_engine --engine sglang --port 30000 &
-python3 -m pytest tests/
-DRY=1 ENGINE=sglang OUT=/tmp/r bash bench/pod_run.sh
-```
-
-Reproduce a measured cell. Results land in `bench/results`.
-
-```
-bench/launch_runpod.sh h100 sglang
-bench/launch_runpod.sh rtx6000 vllm
-modal run bench/launch_modal_b200.py
-modal run bench/launch_modal_b200_vllm.py
-```
-
-## What is in the repo
-
-```
-engine/<engine>/apply_patch.py   patcher for installed trees, refuses when anchors do not match
-engine/<engine>/patches/         patch files derived from the patcher against pinned upstream commits
-engine/<engine>/manifests/       hot, cold, deferred classification per engine version
-trimtab/adapters.py              one call shape for both engines
-trimtab/manifest.py              loads manifests, validates values at the boundary
-trimtab/store.py                 append-only SQLite versions, the table is the history
-trimtab/reconciler.py            converges one replica on its desired version, no-op when there
-trimtab/canary.py                candidate on a subset, gates as data, promote or revert
-trimtab/metrics.py               Prometheus text to counter rates and histogram quantiles
-trimtab/supervisor.py            owns the engine process, hot live, cold by relaunch
-trimtab/server.py                the store over HTTP, and RemoteStore with the Store interface
-trimtab/operator.py              Kubernetes operator, InferenceConfig to store, stdlib api client
-trimtab/cli.py                   set, get, propose, promote, rollback, canary, daemon, supervise
-trimtab/mock_engine.py           both control surfaces without a GPU
-tests/                           41 tests on CPU, plus Postgres and kind-cluster tests that run when those exist
-bench/                           bench, knob sweep, on-pod runner, RunPod and Modal launchers, results
-deploy/k8s/                      CRD, control plane and operator manifests, example object
-docs/upstream/                   ready-to-push patches for SGLang and vLLM with measured numbers in the messages
-docs/                            spec, results, environment notes
-```
-
-Tests cover the adapters, manifest validation, the store on SQLite and on a
-real Postgres, the network API and RemoteStore over the wire, the reconciler,
-canary over a three-replica mock fleet, metrics parsing, the supervisor
-against a real subprocess including cold relaunch and crash recovery, the
-operator against a real kind cluster, and the CLI end to end. The mock was corrected twice from the GPU runs. SGLang returns
-one bool per rank, and vLLM reports a target and an enforced cap separately.
-The mock now does both.
+against a real subprocess including warm reinit, cold relaunch, crash
+recovery and refusing a version it cannot launch, the operator against a real
+kind cluster, the CLI end to end, and this page against `bench/results`. The
+mock was corrected twice from the GPU runs. SGLang returns one bool per rank,
+and vLLM reports a target and an enforced cap separately. The mock now does
+both.
 
 ## License
 
