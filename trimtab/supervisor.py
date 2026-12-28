@@ -1,16 +1,28 @@
 """trimtabd. Owns one engine process and converges it on the desired version.
 
-Hot fields go through the adapter while the engine runs. Cold fields change
-the launch command, so the supervisor drains, stops the engine, relaunches
-with the new flags, waits for health, and records how long that took. Weights
-stay on local disk and warm in the page cache between launches, which is the
-part of a redeploy this path removes (no image pull, no weight download).
-That is the pinned-host path from the spec. GPU-resident reinit needs an
-in-process path neither engine exposes yet and is not claimed here.
+Hot fields go through the adapter while the engine runs.
 
-Cold fields map to flags through one table per engine. A cold field that is
-not in the table is refused rather than guessed.
+Warm fields (the adapter's WARM tuple) are tried in place first. The adapter
+calls the engine's reinit route, which rebuilds the KV pool with the weights
+still on the GPU. If the engine refuses, the supervisor relaunches instead.
+
+Cold fields change the launch command, so the supervisor waits drain_s, stops
+the engine, relaunches with the new flags, waits for health, and records how
+long that took. Weights stay on local disk and warm in the page cache between
+launches, which is the part of a redeploy this path removes (no image pull,
+no weight download).
+
+Cold and warm fields map to launch flags through one table per engine,
+COLD_FLAGS. Warm fields are in it too, because a refused warm reinit and a
+crashed engine both end in a relaunch. A version with a field the table does
+not cover is refused before the engine is touched. The engine keeps serving
+the last applied version and the replica reports failed.
+
+Flag spellings are the pinned engines' own. SGLang 3315356 derives each flag
+from the ServerArgs field name in python/sglang/srt/server_args.py. vLLM
+c0adee9 declares them in vllm/engine/arg_utils.py.
 """
+import json
 import subprocess
 import sys
 import time
@@ -22,17 +34,22 @@ from .store import Store
 
 COLD_FLAGS = {
     "sglang": {
-        "tp_size": "--tp", "ep_size": "--ep-size", "quantization": "--quantization",
+        "tp_size": "--tp-size", "ep_size": "--ep-size", "quantization": "--quantization",
         "kv_cache_dtype": "--kv-cache-dtype", "mem_fraction_static": "--mem-fraction-static",
         "max_total_num_tokens": "--max-total-tokens", "cuda_graph_max_bs": "--cuda-graph-max-bs",
         "attention_backend": "--attention-backend", "page_size": "--page-size",
         "speculative_algorithm": "--speculative-algorithm",
         "speculative_draft_model_path": "--speculative-draft-model-path",
+        "speculative_num_steps": "--speculative-num-steps",
+        "speculative_num_draft_tokens": "--speculative-num-draft-tokens",
+        "watchdog_timeout": "--watchdog-timeout",
     },
     "vllm": {
         "tensor_parallel_size": "--tensor-parallel-size", "quantization": "--quantization",
         "kv_cache_dtype": "--kv-cache-dtype", "max_model_len": "--max-model-len",
-        "cuda_graph_sizes": "--cuda-graph-sizes", "speculative_config": "--speculative-config",
+        "gpu_memory_utilization": "--gpu-memory-utilization",
+        "cuda_graph_sizes": "--cudagraph-capture-sizes", "speculative_config": "--speculative-config",
+        "num_speculative_tokens": "--spec-tokens",
     },
     "mock": {"max_total_num_tokens": "--tokens", "tp_size": "--tp"},
 }
@@ -50,14 +67,29 @@ def base_command(engine, model, port, mock_engine="sglang"):
     raise ValueError(engine)
 
 
+def unmapped(engine, cold_fields):
+    """Cold fields the launcher has no flag for, sorted."""
+    return sorted(k for k in cold_fields if k not in COLD_FLAGS[engine])
+
+
+def flag_args(flag, value):
+    """One launch flag and its value as argv. A list is one flag followed by
+    each item (vLLM's --cudagraph-capture-sizes). A mapping is one JSON
+    argument (vLLM's --speculative-config), since str() of a dict is not JSON."""
+    if isinstance(value, (list, tuple)):
+        return [flag] + [str(x) for x in value]
+    if isinstance(value, dict):
+        return [flag, json.dumps(value, sort_keys=True)]
+    return [flag, str(value)]
+
+
 def build_command(engine, model, port, cold_fields, extra_flags=(), mock_engine="sglang"):
-    table = COLD_FLAGS[engine]
-    unknown = sorted(k for k in cold_fields if k not in table)
+    unknown = unmapped(engine, cold_fields)
     if unknown:
         raise ValueError(f"no launch flag for cold fields {unknown} on {engine}")
     cmd = base_command(engine, model, port, mock_engine) + list(extra_flags)
     for k, v in sorted(cold_fields.items()):
-        cmd += [table[k], str(v)]
+        cmd += flag_args(COLD_FLAGS[engine][k], v)
     return cmd
 
 
@@ -127,6 +159,9 @@ class Supervisor:
             return "healthy"
 
         hot, cold = self.split(desired.fields)
+        unknown = unmapped(self.launcher, cold)
+        if unknown:
+            return self.refuse(f"no launch flag for cold fields {unknown} on {self.launcher}, version {desired.id} refused")
         if not self.alive() or cold != (self.cold_applied or {}):
             changed = {k: v for k, v in cold.items() if (self.cold_applied or {}).get(k) != v}
             removed = set(self.cold_applied or {}) - set(cold)
@@ -160,6 +195,21 @@ class Supervisor:
         detail = f"reinit_s={self.last_reinit_s:.3f} kind={self.last_reinit_kind}" if self.last_reinit_s is not None else ""
         self.store.record_status(self.replica_id, self.group, desired.id, "healthy", detail)
         return "healthy"
+
+    def refuse(self, detail):
+        """Refuse the desired version without touching a running engine. Checked
+        before stop(), so a version the launcher cannot express never takes the
+        engine down. A dead engine comes back on the launch fields that last
+        worked, with the last applied version's hot fields put back."""
+        if not self.alive():
+            self.launch(self.cold_applied or {})
+            if self.applied_version_id is not None:
+                hot, _ = self.split(self.store.version(self.applied_version_id).fields)
+                accepted, _ = self.manifest.validate(hot)
+                if accepted:
+                    self.adapter.set_hot(accepted)
+        self.store.record_status(self.replica_id, self.group, self.applied_version_id, "failed", detail)
+        return "failed"
 
     def run(self, interval_s=1.0, stop=None):
         try:
