@@ -15,16 +15,16 @@ Then push to a fork and open the PR. The commit message is the PR body.
 Expect upstream to ask for the trimtab prefix to be dropped from names,
 which is fine, the adapters read the manifest and can follow a rename.
 
-## State, 27 December 2026
+## State, 28 December 2026
 
 | | sglang #37661 | vllm #55018 |
 |---|---|---|
-| contents | `max_queued_requests` and `max_prefill_tokens` live, strict value types on `/set_internal_state` | knobs plus warm reinit |
-| commits | 2 | 4 |
-| last pushed | 27 December 2026, rebased onto sglang main `34cf0c4` | 25 September 2026 |
-| tests | `test/registered/unit/managers/scheduler_components/test_internal_state_queue_and_prefill_limits.py`, 22 cases | `tests/v1/engine/test_trimtab_knobs.py` |
-| mergeable | yes | no, it has conflicted with vllm main since 14 November 2026 |
-| blocked on | a maintainer commenting `/tag-and-rerun-ci`, then a review | a rebase over 6,647 commits, then the `ready` label |
+| contents | `max_queued_requests` and `max_prefill_tokens` live, strict value types on `/set_internal_state` | `max_num_seqs`, `max_num_batched_tokens`, `long_prefill_token_threshold` and `log_level` live through `/trimtab/set_knobs` |
+| commits | 2 | 6 |
+| last pushed | 27 December 2026, rebased onto sglang main `34cf0c4` | 28 December 2026, rebased onto vllm main `de413a3` |
+| tests | `test/registered/unit/managers/scheduler_components/test_internal_state_queue_and_prefill_limits.py`, 22 cases | `tests/v1/engine/test_trimtab_knobs.py`, 24 cases |
+| mergeable | yes | yes |
+| blocked on | a maintainer commenting `/tag-and-rerun-ci`, then a review | the `ready` label from a maintainer, then a review |
 
 ### sglang #37661
 
@@ -62,9 +62,42 @@ kept in `sglang-followup-reinit.py.txt` for a follow-up PR once the knobs land.
 
 ### vllm #55018
 
-Nothing has been pushed since 25 September 2026. The three review findings
-were addressed then: validation before release, shutting down the replaced
-scheduler, and handling a cache that is not in a CuMem pool. The bot marked it
-`needs-rebase` on 22 September and again on 14 November 2026, and the branch
-is now 6,647 commits behind vllm main. It needs a rebase before anyone can
-review or merge it.
+The PR no longer matches `0001-Core-Hot-scheduler-knobs-*.patch` in this
+folder. That file is still the patch trimtab applies to the pinned commit
+`c0adee9`. On 28 December 2026 the PR was rebased over 6,648 commits onto vllm
+main `de413a3` and cut to the live knobs.
+
+The rebase had two textual conflicts, both in `vllm/v1/engine/core.py`. Main
+replaced `_reject_add_in_shutdown` with `_reject_add` where the PR had inserted
+its methods, and the PR's formatting commit had rewrapped two Ray URLs in
+comments that main had since edited. Both took main's text.
+
+It turned up four conflicts in behavior that git did not flag.
+
+| what main changed | effect on the PR | what the PR does now |
+|---|---|---|
+| vllm #56758, 17 September 2026, admits requests against `max_num_active_reqs`. `max_num_running_reqs` is only the runner's slot count | the `max_num_seqs` knob wrote the slot count, admission ignored it, and the next step failed `assert len(self.running) <= self.max_num_running_reqs` | the knob writes `max_num_active_reqs`. The hook in `Scheduler.schedule()` is gone |
+| without chunked prefill, frontends cap prompt length from the boot token budget. Speculative decoding, the DP prefill hold and `disable_chunked_mm_input` each derive a limit from it too | a lower live budget could strand a prompt the frontend had accepted | the token budget knob is refused in those four configurations, and floored at `max_num_seqs` plus any prefill chunk alignment |
+| Model Runner V1 was removed, `allocator_and_pools` holds lists, `EngineCore.log_stats` became `collect_stats` | the warm reinit calls methods that no longer exist | the reinit is split out, see below |
+| `vllm serve` picks the Rust frontend when its binary is present | the Python dev routes return 404 there | documented as Python frontend only. Launch with `VLLM_USE_RUST_FRONTEND=0` |
+
+The PR's old test file never ran. It read `EngineCore.trimtab_set_knobs` while
+the methods sat on `EngineCoreProc`, so pytest stopped at collection, and its
+fake scheduler had no admission path. The 24 cases now build a real
+`Scheduler`. The knob code moved out of `core.py` into
+`vllm/v1/engine/live_knobs.py`, which leaves 7 added lines in `core.py` and
+none in `scheduler.py`.
+
+This revision has not run on a GPU. It has the unit tests and one run against
+a CPU server (SmolLM2-135M, `max_num_seqs` 8 to 2 to 5 to 8 with 24
+completions in flight, 24 of 24 returned). The numbers in `bench/results` were
+measured with the patch on `c0adee9`, which predates vllm #56758.
+
+vllm #54816, a maintainer's draft from 1 September 2026, prototypes the same
+live sequence cap behind `PATCH /v1/runtime_config`. The PR description says so.
+
+No maintainer has reviewed it.
+
+The vLLM KV pool reinit was split out of #55018 on 28 December 2026 and is
+kept in `vllm-followup-reinit.py.txt`. It needs a port to Model Runner V2 and a
+GPU run before it can be opened as a follow-up.
